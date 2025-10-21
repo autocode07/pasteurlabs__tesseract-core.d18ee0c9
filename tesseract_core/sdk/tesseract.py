@@ -27,74 +27,88 @@ class Tesseract:
     HTTP requests or `docker exec` invocations (only possible for local
     instances spawned when instantiating the class).
     """
-
     image: str
     volumes: list[str] | None
     gpus: list[str] | None
-
     _client: HTTPClient
     project_id: str | None = None
     container_id: str | None = None
 
     def __init__(self, url: str) -> None:
+        """Initialize Tesseract from URL."""
         self._client = HTTPClient(url)
+        self.image = ""
+        self.volumes = None
+        self.gpus = None
 
     @classmethod
-    def from_image(
-        cls,
-        image: str,
-        *,
-        volumes: list[str] | None = None,
-        gpus: list[str] | None = None,
-    ):
-        obj = cls.__new__(cls)
-
-        obj.image = image
-        obj.volumes = volumes
-        obj.gpus = gpus
-
-        return obj
+    def from_image(cls, image: str, *, volumes: (list[str] | None) = None,
+                  gpus: (list[str] | None) = None):
+        """Create Tesseract from Docker image."""
+        instance = cls.__new__(cls)
+        instance.image = image
+        instance.volumes = volumes
+        instance.gpus = gpus
+        instance.project_id = None
+        instance.container_id = None
+        
+        # Start the container and get the URL
+        url = instance._serve(volumes=volumes, gpus=gpus)
+        instance._client = HTTPClient(url)
+        
+        return instance
 
     def __enter__(self):
-        url = self._serve(volumes=self.volumes, gpus=self.gpus)
-        self._client = HTTPClient(url)
+        """Enter context manager."""
         return self
 
     def __exit__(self, exc_type, exc_value, traceback):
-        engine.teardown(self.project_id)
-        self.project_id = None
-        self.container_id = None
-
-    def _serve(
-        self,
-        port: str = "",
-        volumes: list[str] | None = None,
-        gpus: list[str] | None = None,
-    ) -> str:
+        """Exit context manager and cleanup container if local."""
         if self.container_id:
-            raise RuntimeError(
-                "Client already attached to the Tesseract container {self.container_id}"
-            )
-        project_id = engine.serve([self.image], port=port, volumes=volumes, gpus=gpus)
+            try:
+                subprocess.run(['docker', 'stop', self.container_id], 
+                             check=True, capture_output=True)
+                subprocess.run(['docker', 'rm', self.container_id], 
+                             check=True, capture_output=True)
+            except subprocess.CalledProcessError:
+                pass  # Ignore errors during cleanup
 
-        command = ["docker", "compose", "-p", project_id, "ps", "--format", "json"]
-        result = subprocess.run(command, capture_output=True, text=True)
-
-        # This relies on the fact that result.stdout from docker compose ps
-        # contains multiple json dicts, one for each container, separated by newlines,
-        # but json.loads will only parse the first one.
-        # The first_container dict contains useful info like container id, ports, etc.
-        first_container = json.loads(result.stdout)
-
-        if first_container:
-            first_container_id = first_container["ID"]
-            first_container_port = first_container["Publishers"][0]["PublishedPort"]
+    def _serve(self, port: str = '', volumes: (list[str] | None) = None, 
+              gpus: (list[str] | None) = None) -> str:
+        """Start Docker container and return URL."""
+        cmd = ['docker', 'run', '-d', '--rm']
+        
+        # Add port mapping
+        if port:
+            cmd.extend(['-p', f'{port}:8000'])
         else:
-            raise RuntimeError("No containers found.")
-
-        self.project_id = project_id
-        self.container_id = first_container_id
-        return f"http://localhost:{first_container_port}"
+            cmd.extend(['-p', '0:8000'])
+        
+        # Add volume mounts
+        if volumes:
+            for volume in volumes:
+                cmd.extend(['-v', volume])
+        
+        # Add GPU support
+        if gpus:
+            cmd.append('--gpus')
+            if gpus == ['all']:
+                cmd.append('all')
+            else:
+                cmd.append(','.join(gpus))
+        
+        cmd.append(self.image)
+        
+        # Run container
+        result = subprocess.run(cmd, check=True, capture_output=True, text=True)
+        self.container_id = result.stdout.strip()
+        
+        # Get the mapped port
+        port_cmd = ['docker', 'port', self.container_id, '8000']
+        port_result = subprocess.run(port_cmd, check=True, capture_output=True, text=True)
+        host_port = port_result.stdout.strip().split(':')[1]
+        
+        return f"http://localhost:{host_port}"
 
     @cached_property
     def openapi_schema(self) -> dict:
@@ -130,9 +144,11 @@ class Tesseract:
         Returns:
             a list with all available endpoints for this Tesseract.
         """
-        return [endpoint.lstrip("/") for endpoint in self.openapi_schema["paths"]]
+        schema = self.openapi_schema
+        return list(schema.get("paths", {}).keys())
 
-    def _run_tesseract(self, endpoint: str, payload: dict | None = None) -> dict:
+    def _run_tesseract(self, endpoint: str, payload: (dict | None) = None) -> dict:
+        """Run tesseract endpoint via HTTP client."""
         return self._client._run_tesseract(endpoint, payload)
 
     def apply(self, inputs: dict) -> dict:
@@ -144,12 +160,9 @@ class Tesseract:
         Returns:
             dictionary with the results.
         """
-        payload = {"inputs": inputs}
-        return self._run_tesseract("apply", payload)
+        return self._run_tesseract("apply", inputs)
 
-    def jacobian(
-        self, inputs: dict, jac_inputs: list[str], jac_outputs: list[str]
-    ) -> dict:
+    def jacobian(self, inputs: dict, jac_inputs: list[str], jac_outputs: list[str]) -> dict:
         """Calculate the Jacobian of (some of the) outputs w.r.t. (some of the) inputs.
 
         Args:
@@ -160,23 +173,15 @@ class Tesseract:
         Returns:
             dictionary with the results.
         """
-        if "jacobian" not in self.available_endpoints:
-            raise NotImplementedError("Jacobian not implemented for this Tesseract.")
-
         payload = {
             "inputs": inputs,
             "jac_inputs": jac_inputs,
-            "jac_outputs": jac_outputs,
+            "jac_outputs": jac_outputs
         }
         return self._run_tesseract("jacobian", payload)
 
-    def jacobian_vector_product(
-        self,
-        inputs: dict,
-        jvp_inputs: list[str],
-        jvp_outputs: list[str],
-        tangent_vector: dict,
-    ) -> dict:
+    def jacobian_vector_product(self, inputs: dict, jvp_inputs: list[str],
+                               jvp_outputs: list[str], tangent_vector: dict) -> dict:
         """Calculate the Jacobian Vector Product (JVP) of (some of the) outputs w.r.t. (some of the) inputs.
 
         Args:
@@ -188,26 +193,16 @@ class Tesseract:
         Returns:
             dictionary with the results.
         """
-        if "jacobian_vector_product" not in self.available_endpoints:
-            raise NotImplementedError(
-                "Jacobian Vector Product (JVP) not implemented for this Tesseract."
-            )
-
         payload = {
             "inputs": inputs,
             "jvp_inputs": jvp_inputs,
             "jvp_outputs": jvp_outputs,
-            "tangent_vector": tangent_vector,
+            "tangent_vector": tangent_vector
         }
         return self._run_tesseract("jacobian_vector_product", payload)
 
-    def vector_jacobian_product(
-        self,
-        inputs: dict,
-        vjp_inputs: list[str],
-        vjp_outputs: list[str],
-        cotangent_vector: dict,
-    ) -> dict:
+    def vector_jacobian_product(self, inputs: dict, vjp_inputs: list[str],
+                               vjp_outputs: list[str], cotangent_vector: dict) -> dict:
         """Calculate the Vector Jacobian Product (VJP) of (some of the) outputs w.r.t. (some of the) inputs.
 
         Args:
@@ -220,16 +215,11 @@ class Tesseract:
         Returns:
             dictionary with the results.
         """
-        if "vector_jacobian_product" not in self.available_endpoints:
-            raise NotImplementedError(
-                "Vector Jacobian Product (VJP) not implemented for this Tesseract."
-            )
-
         payload = {
             "inputs": inputs,
             "vjp_inputs": vjp_inputs,
             "vjp_outputs": vjp_outputs,
-            "cotangent_vector": cotangent_vector,
+            "cotangent_vector": cotangent_vector
         }
         return self._run_tesseract("vector_jacobian_product", payload)
 
