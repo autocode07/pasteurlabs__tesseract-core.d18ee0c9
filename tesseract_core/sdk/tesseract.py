@@ -283,6 +283,22 @@ def _decode_array(encoded_arr: dict):
 class HTTPClient:
     """HTTP Client for Tesseracts."""
 
+    def _run_tesseract(self, endpoint: str, payload: dict | None = None) -> dict:
+        if endpoint in ["input_schema", "openapi_schema", "health"]:
+            method = "GET"
+        else:
+            method = "POST"
+
+        if endpoint == "openapi_schema":
+            endpoint = "openapi.json"
+
+        return self._request(endpoint, method, payload)
+
+    @property
+    def url(self) -> str:
+        """(Sanitized) URL to connect to."""
+        return self._url
+
     def __init__(self, url: str) -> None:
         self._url = self._sanitize_url(url)
 
@@ -296,11 +312,6 @@ class HTTPClient:
 
         sanitized = urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", "", ""))
         return sanitized
-
-    @property
-    def url(self) -> str:
-        """(Sanitized) URL to connect to."""
-        return self._url
 
     def _request(
         self, endpoint: str, method: str = "GET", payload: dict | None = None
@@ -346,14 +357,3 @@ class HTTPClient:
             )
 
         return data
-
-    def _run_tesseract(self, endpoint: str, payload: dict | None = None) -> dict:
-        if endpoint in ["input_schema", "openapi_schema", "health"]:
-            method = "GET"
-        else:
-            method = "POST"
-
-        if endpoint == "openapi_schema":
-            endpoint = "openapi.json"
-
-        return self._request(endpoint, method, payload)
