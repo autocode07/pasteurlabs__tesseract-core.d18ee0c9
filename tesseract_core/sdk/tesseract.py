@@ -286,17 +286,6 @@ class HTTPClient:
     def __init__(self, url: str) -> None:
         self._url = self._sanitize_url(url)
 
-    @staticmethod
-    def _sanitize_url(url: str) -> str:
-        parsed = urlparse(url)
-
-        if not parsed.scheme:
-            url = f"http://{url}"
-            parsed = urlparse(url)
-
-        sanitized = urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", "", ""))
-        return sanitized
-
     @property
     def url(self) -> str:
         """(Sanitized) URL to connect to."""
